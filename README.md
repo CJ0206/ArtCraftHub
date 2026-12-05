@@ -7,15 +7,17 @@ A small self-hosted launcher for the ArtCraft web apps (WordCraft, GridCraft, De
 - **Dark by default**, in a near-black palette with filled grey cards and one blue accent to sit alongside the ArtCraft apps, with a matching light theme toggle. The layout and text scale with the screen, and the header uses compact icon buttons (Help, theme, Settings).
 - **Works on phones and tablets.** Home is a single clear column on a phone. Apps get a larger virtual window scaled to fit the screen, with zoom (+ and −), a fit button, and a Move view mode for looking around when zoomed in. Switch it off under Settings → Preferences if you prefer apps at their normal size.
 - **Tabs stay alive** while you switch between apps, so nothing reloads or loses state.
-- **Several tabs of one app.** Clicking an app on Home always opens a new tab, so the same app can be open more than once (WordCraft, WordCraft 2, …). The **+** in the title bar and Shift-click on a rail icon do the same.
-- **Launcher rail.** While an app is open, a scrollable column of app icons on the left switches between apps. It can be hidden, and on phones it becomes a drawer opened from the top-left button. Tabs show whether each app is showing or running in the background, and the open app sits in a framed window with a title bar (icon, name, version, new tab, close).
+- **Several tabs of one app.** Clicking an app on Home always opens a new tab, so the same app can be open more than once (WordCraft, WordCraft 2, …). The **+** in the title bar and Shift-click on a rail icon do the same. Tabs are named after the open document when the app reports one (like a desktop window), and after the app otherwise.
+- **Launcher rail.** While an app is open, a scrollable column of app icons on the left switches between apps. It can be hidden, and on phones it becomes a drawer opened from the top-left button. Tabs show whether each app is showing or running in the background, and the open app sits in a framed window with a title bar (icon, name, version, document name) and window controls: **+** (another tab of the app), **−** (minimise: back to the last app you used, or Home), **full screen** (the app fills the whole browser tab; press again or Esc to return) and **×** (close).
 - **Home grid fits the screen.** Groups share the same columns, as many as fit (4, 5 or more on wide screens, limited by the biggest group), and the whole block stays centred.
 - **Warns before you close the page** while apps are open, and **reopens your tabs** after a refresh or crash.
 - **Updates itself.** The container checks each app's GitHub releases every few hours and installs new versions without a restart. Visitors see a banner offering to refresh.
 - **Progress you can hide.** While an app installs or updates, a card at the bottom-left shows what is happening with a moving progress bar. Hide it and carry on working; it comes back to say the app is ready, or why it could not be installed.
 - **Checks what it installs.** Every download is verified before use. Misplaced files are moved into place, and if the newest release is broken the hub keeps or installs the newest one that works and tells you why in Settings.
-- **Settings screen**, opened as its own tab from the gear in the header or at the bottom of the rail. **Preferences** (theme, close warning, reopening tabs, small screens) are for every visitor, and **Admin sign-in** unlocks pages to add, edit, remove and update apps, switch automatic updates on or off per app, pin an app to a version, rename groups, choose group colours, and set an optional contact line for the home page footer. The admin pages need your admin token.
-- **Explains failures.** If an app cannot start, a bar above it says why. The Help button covers using the apps, fixing problems, adding apps and the limitations.
+- **Settings screen**, opened as its own tab from the gear in the header or at the bottom of the rail (the **?** opens it on the help pages). **Preferences** (theme, close warning, reopening tabs, small screens) are for every visitor, and **Admin sign-in** unlocks pages to add, edit, remove and update apps, switch automatic updates on or off per app, pin an app to a version, rename groups, choose group colours, and set an optional contact line for the home page footer. The admin pages need your admin token.
+- **App store.** Admins can browse the projects in the official ArtCraft Launcher, see which ones have a web build that can run here, and add them with one click (or all the ready ones together). The list refreshes itself on the same schedule as app updates. Adding any other GitHub project by hand still works.
+- **Help and support inside Settings.** Using the apps, fixing problems, adding apps, limits and privacy, and a contact page (using the footer contact if the owner set one) are pages in the Settings sidebar. There is no separate help pop-up.
+- **Explains failures.** If an app cannot start, a bar above it says why, and Settings → Help and support has a page on what to try.
 - **No uploads.** The server has no endpoint that accepts files. Opening and saving happen in the visitor's browser.
 - **amd64, arm64 and armv7**, so it runs on a Raspberry Pi and on normal PCs.
 
@@ -47,9 +49,11 @@ Browsers only offer the file picker, clipboard access and persistent storage on 
 | `KEEP_VERSIONS` | `2` | Installed versions kept per app. |
 | `MAX_ZIP_MB` | `400` | Refuse release files bigger than this. |
 | `QUIET_APPS` | on | Hides routine log, info and debug messages from apps so the browser console shows warnings and errors only. Set to `0` to see everything. |
+| `STORE_URL` | the official launcher's README | Where the App store reads its list of projects. Set it empty to use only the built-in list. |
+| `STORE_REFRESH_HOURS` | `24` | How often the store list is refreshed and each project is re-checked for a web build. |
 | `CROSS_ORIGIN_ISOLATION` | off | Set to `1` to send COOP/COEP headers, only if an app needs multi-threaded WebAssembly. |
 
-Everything lives in the `/data` volume: `apps.json` (your list), `categories.json` (group colours), `state.json` (versions, errors and known-broken releases), `settings.json` (footer contact), `defaults-seen.json` and `apps/` (the downloaded sites). Delete the volume to start over.
+Everything lives in the `/data` volume: `apps.json` (your list), `categories.json` (group colours), `state.json` (versions, errors and known-broken releases), `settings.json` (footer contact), `store.json` and `store-icons/` (the App store list and its cached icons), `defaults-seen.json` and `apps/` (the downloaded sites). Delete the volume to start over.
 
 ## Changing the default apps and groups
 
@@ -66,6 +70,18 @@ The apps every new install starts with are listed in **`default-apps.json`**. Ed
 - Group **colours** are chosen in Settings → Groups, per install. Colours are only kept for groups that still have apps.
 
 ## Adding and updating apps
+
+### App store
+
+**Settings → App store** (after signing in as admin) lists known projects from the official [ArtCraft Launcher](https://github.com/storytold/craft-launcher): name, description, icon, and whether it is a community project. The launcher keeps its list inside the app, so the hub reads the app table in the launcher's README. If that format ever changes, or GitHub cannot be reached, the hub falls back to a built-in copy of the list (`store-fallback.json`).
+
+- Each project is checked for a web build the same way installs are (a recognisable web zip in its newest releases). The card says **Web build found (version)** or **No web build yet**, and **Add** is only offered when one is found. **Check again** re-runs the check for one project.
+- **Add** installs it like any other app, with progress in the card at the bottom-left, and gives it a starting group you can rename later. **Add all ready** adds every project with a web build, one after another, so a small server is not overloaded.
+- **New** marks projects that appeared in the launcher's list recently. Projects already in your hub show as **Added**.
+- The list refreshes on the same schedule as app updates (`STORE_REFRESH_HOURS`, default daily) and with **Refresh list**. It adds about one GitHub request per project per refresh, so setting `GITHUB_TOKEN` is a good idea.
+- You stay in control: nothing is added without you, apps can be removed or edited in **Apps**, and any GitHub project can still be added under **Add or edit an app**.
+
+### Adding any other project
 
 In **Settings → Add or edit an app** (after signing in as admin), enter a GitHub repository such as `storytold/photocraft`, optionally with a group, description, release file pattern and icon address. The Group box suggests only the groups that exist now, and you can type a new one.
 
@@ -99,6 +115,7 @@ If something fails, the in-app **Help** button lists what visitors can try, and 
 - **Apps share one origin.** Each app runs in an iframe at `/apps/<name>/` on the same domain. That keeps the file picker working and lets tabs share the page, but all apps then share the browser's localStorage and IndexedDB for your domain. If two apps use the same storage key they could overwrite each other. If you see that, the fix is to serve each app on its own subdomain.
 - **Several tabs of one app share that app's saved data.** Save to files, and take care with apps that keep a library in the browser.
 - **Treat releases as trusted code.** Because of the shared origin, an app can in principle see the dashboard's storage. Only add repositories you trust. The admin token is kept in memory only and is never written to browser storage.
+- **Document names depend on the app.** The hub shows the name an app reports for its window: a change to `document.title`, or the web build of egui apps saying `Unhandled egui viewport command: Title(...)` (the hub passes the title on and hides that message). An app that reports nothing keeps the app name on its tab. App authors can also call `window.artcraftHub.setTitle('Name')`.
 - **Crash recovery has limits.** The hub remembers which tabs were open. What is inside each document is up to the app: it survives a crash only if that app autosaves to browser storage. Saving to a file on the device is the only guarantee.
 - **Close warnings depend on the browser.** Browsers show the warning only after you have clicked or typed on the page, most phone browsers never show it, and none can warn on a crash or shutdown. Settings → Preferences says whether it is active. Background-tab sleeping (Chrome's Memory Saver, Edge's sleeping tabs) can unload apps silently, so add the site to the always-active list.
 - **The "unsaved changes" warning is generic.** Browsers do not let a page see what is unsaved inside an app, so the warning appears whenever any app tab is open. It cannot fire if the browser itself crashes.
@@ -110,52 +127,97 @@ The app windows in these screenshots are placeholders, so the hub's own interfac
 
 ### Dark and light
 
-Each pair shows the dark theme above the light theme.
+<table>
+  <tr><th width="50%">Dark</th><th width="50%">Light</th></tr>
+  <tr><td colspan="2" align="center"><b>Home.</b> Groups share the same columns, and an <b>Update</b> tag marks an app with a newer version available.</td></tr>
+  <tr>
+    <td><img src="docs/screenshots/home-dark.png" alt="Home page, dark theme" width="100%"></td>
+    <td><img src="docs/screenshots/home-light.png" alt="Home page, light theme" width="100%"></td>
+  </tr>
+  <tr><td colspan="2" align="center"><b>An app open.</b> The launcher rail on the left, tabs named after documents, and a framed window with a title bar.</td></tr>
+  <tr>
+    <td><img src="docs/screenshots/app-dark.png" alt="An app open, dark theme" width="100%"></td>
+    <td><img src="docs/screenshots/app-light.png" alt="An app open, light theme" width="100%"></td>
+  </tr>
+  <tr><td colspan="2" align="center"><b>Settings.</b> Opens as its own tab. Preferences are for everyone; the gear at the bottom of the rail is highlighted.</td></tr>
+  <tr>
+    <td><img src="docs/screenshots/settings-dark.png" alt="Settings, dark theme" width="100%"></td>
+    <td><img src="docs/screenshots/settings-light.png" alt="Settings, light theme" width="100%"></td>
+  </tr>
+</table>
 
-| Home | App | Settings |
-| --- | --- | --- |
-| <img src="docs/screenshots/compare-home.png" alt="Home page, dark above and light below" width="900"> | <img src="docs/screenshots/compare-app.png" alt="An app open with the launcher rail, dark above and light below" width="900"> | <img src="docs/screenshots/compare-settings.png" alt="The Settings screen, dark above and light below" width="900"> |
+### Tabs, window controls and wide screens
 
-### Home and wide screens
+<table>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/tabs.png" alt="Three tabs named after their open documents" width="100%"><br><sub><b>Tabs named after documents.</b> The title bar has <b>+</b> (another tab of the app), <b>&minus;</b> (minimise), full screen and <b>&times;</b>. A count on the launcher icon shows an app is open more than once.</sub></td>
+    <td valign="top"><img src="docs/screenshots/full-screen.png" alt="An app in full screen" width="100%"><br><sub><b>Full screen.</b> The app fills the whole browser tab. Only its title bar stays, with a button to restore the normal view. Esc does the same.</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top"><img src="docs/screenshots/wide-screen.png" alt="Home page on a wide screen with several columns" width="100%"><br><sub><b>Wide screens.</b> Tiles share the same columns, as many as fit, and the block stays centred.</sub></td>
+  </tr>
+</table>
 
-Groups share the same columns, so tiles line up, and the grid uses as many columns as the screen allows.
+### Help and support
 
-<img src="docs/screenshots/wide-screen.png" alt="Home page on a wide screen with five columns" width="900">
+Help lives in Settings. There is no separate pop-up.
 
-### Working in an app
+<table>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/settings-help.png" alt="Settings, Help and support, Using the apps" width="100%"><br><sub><b>Using the apps.</b> Help and support has its own group in the sidebar, with pages for fixing problems, adding apps and limits.</sub></td>
+    <td valign="top"><img src="docs/screenshots/settings-support.png" alt="Settings, Contact support" width="100%"><br><sub><b>Contact support.</b> Shows the owner's contact from the home page footer, and what to include when asking for help.</sub></td>
+  </tr>
+</table>
 
-The launcher rail on the left switches apps, the tabs show what is showing or running in the background, and the framed window has a title bar with a button to open another tab of the same app.
+### Settings for admins
 
-| One app | Two of the same app |
-| --- | --- |
-| <img src="docs/screenshots/app-dark.png" alt="An app open in the dark theme" width="900"> | <img src="docs/screenshots/multiple-tabs.png" alt="Two tabs of one app and a second app, with a count on the launcher icon" width="900"> |
+The admin pages appear after signing in with the admin token.
 
-### Settings
-
-Settings opens as its own tab, from the gear in the header or at the bottom of the rail. **Preferences** are for every visitor; the admin pages appear after **Admin sign-in**.
-
-| Preferences | Admin Sign-in | App Management |
-| --- | --- | --- |
-| <img src="docs/screenshots/settings-with-app.png" alt="The Settings tab beside an open app, showing Preferences" width="900"> | <img src="docs/screenshots/settings-signin-dark.png" alt="Admin sign-in page" width="900"> | <img src="docs/screenshots/settings-apps-dark.png" alt="The Apps admin page with an available update and a pinned app" width="900"> |
-
-| Add / Edit Apps | Group Settings | Footer Settings |
-| --- | --- | --- |
-| <img src="docs/screenshots/settings-edit-dark.png" alt="The Add or edit an app page" width="900"> | <img src="docs/screenshots/settings-groups-dark.png" alt="The Groups page: rename groups and choose colours" width="900"> | <img src="docs/screenshots/settings-footer-dark.png" alt="The Home page footer page" width="900"> |
-
-### Help
-
-<img src="docs/screenshots/help.png" alt="The Help and information panel" width="760">
+<table>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/settings-dark.png" alt="Preferences" width="100%"><br><sub><b>Preferences.</b> Theme, close warning, reopening tabs and small screens. Saved per browser, for every visitor.</sub></td>
+    <td valign="top"><img src="docs/screenshots/settings-signin.png" alt="Admin sign-in" width="100%"><br><sub><b>Admin sign-in.</b> The only thing a visitor sees under Admin.</sub></td>
+  </tr>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/settings-apps.png" alt="Apps" width="100%"><br><sub><b>Apps.</b> Updates, pinning and versions for each app, with an update-available chip.</sub></td>
+    <td valign="top"><img src="docs/screenshots/settings-store.png" alt="App store" width="100%"><br><sub><b>App store.</b> Known projects from the official ArtCraft Launcher, each checked for a web build before it can be added.</sub></td>
+  </tr>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/settings-store-more.png" alt="App store, further down" width="100%"><br><sub><b>App store, further down.</b> <b>New</b> and <b>Community</b> badges, and <b>Add all ready</b> to install every project with a web build.</sub></td>
+    <td valign="top"><img src="docs/screenshots/settings-edit.png" alt="Add or edit an app" width="100%"><br><sub><b>Add or edit an app.</b> Any GitHub project can still be added by hand. Edit opens this page filled in.</sub></td>
+  </tr>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/settings-groups.png" alt="Groups" width="100%"><br><sub><b>Groups.</b> Rename a group to move every app in it, and choose its colour.</sub></td>
+    <td valign="top"><img src="docs/screenshots/settings-footer.png" alt="Home page footer" width="100%"><br><sub><b>Home page footer.</b> An optional contact line, off by default.</sub></td>
+  </tr>
+</table>
 
 ### Phones and tablets
 
-<img src="docs/screenshots/tablet.png" alt="An app on a tablet with zoom controls" width="420">
-
-<img src="docs/screenshots/mobile.png" alt="Phone: home, an app with the launcher collapsed, and the launcher drawer open" width="900">
-
-<img src="docs/screenshots/mobile-settings.png" alt="Phone: Settings with the sections as a strip, and the admin Apps page" width="620">
+<table>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/phone-home.png" alt="Phone home page" width="100%"><br><sub><b>Home.</b> A single column.</sub></td>
+    <td valign="top"><img src="docs/screenshots/phone-app.png" alt="An app on a phone" width="100%"><br><sub><b>An app.</b> Scaled to fit, with zoom, move and full screen controls.</sub></td>
+    <td valign="top"><img src="docs/screenshots/phone-drawer.png" alt="The launcher drawer on a phone" width="100%"><br><sub><b>Launcher drawer.</b> Opened from the top-left button.</sub></td>
+  </tr>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/phone-settings.png" alt="Settings on a phone" width="100%"><br><sub><b>Settings.</b> The sidebar becomes a strip across the top.</sub></td>
+    <td valign="top"><img src="docs/screenshots/phone-store.png" alt="The App store on a phone" width="100%"><br><sub><b>App store.</b> The same pages, one column.</sub></td>
+    <td valign="top"><img src="docs/screenshots/tablet.png" alt="An app on a tablet" width="100%"><br><sub><b>Tablet.</b> The launcher rail stays, with zoom controls.</sub></td>
+  </tr>
+</table>
 
 ### Install and update notices
 
-<img src="docs/screenshots/install-notices.png" alt="The progress card while installing, when ready, and if it fails" width="420">
+A card at the bottom-left shows progress. It can be hidden while the work carries on, and it comes back when the app is ready or if it could not be installed.
 
-<img src="docs/screenshots/notice-in-context.png" alt="The ready notice at the bottom-left over an open app" width="900">
+<table>
+  <tr>
+    <td valign="top"><img src="docs/screenshots/notice-working.png" alt="The progress card while installing" width="100%"><br><sub><b>While it works.</b> A moving bar and what it is doing now.</sub></td>
+    <td valign="top"><img src="docs/screenshots/notice-ready.png" alt="The card when the app is ready" width="100%"><br><sub><b>When it is ready.</b> With an Open button.</sub></td>
+    <td valign="top"><img src="docs/screenshots/notice-failed.png" alt="The card when installing failed" width="100%"><br><sub><b>If it fails.</b> With the reason and a way to Settings.</sub></td>
+  </tr>
+  <tr>
+    <td colspan="3" valign="top"><img src="docs/screenshots/notice-in-context.png" alt="The ready card at the bottom-left over an open app" width="100%"><br><sub><b>In context.</b> The card sits over the page without blocking it.</sub></td>
+  </tr>
+</table>
