@@ -689,7 +689,12 @@
 
   $('#fitPref').addEventListener('change', (e) => { prefs.fit = e.target.checked; store.set('fit', prefs.fit); layoutAll(); });
 
-  function saveSession() { if (prefs.restore) store.set('session', { tabs: openTabs.map((t) => ({ tid: t.tid, app: t.app, num: t.num, title: t.title || '' })), active, seq: tidSeq, settings: settingsOpen }); }
+  // Only app tabs are remembered. Settings is never reopened by itself; if you leave it open, the next visit resumes on the tab you came from.
+  function saveSession() {
+    if (!prefs.restore) return;
+    const resume = active === 'settings' ? (tabById(beforeSettings) ? beforeSettings : 'home') : active;
+    store.set('session', { tabs: openTabs.map((t) => ({ tid: t.tid, app: t.app, num: t.num, title: t.title || '' })), active: resume, seq: tidSeq });
+  }
 
   window.addEventListener('beforeunload', (e) => {
     if (!prefs.warn || !frames.size) return undefined;
@@ -1252,10 +1257,9 @@
       openTabs = s.tabs.map((x) => (typeof x === 'string' ? { app: x } : x)).filter((x) => x && appById(x.app))
         .map((x) => ({ tid: typeof x.tid === 'string' && /^t\d+$/.test(x.tid) ? x.tid : `t${++tidSeq}`, app: x.app, num: Number(x.num) || 1, title: typeof x.title === 'string' ? x.title.slice(0, 200) : '', stale: Boolean(x.title) }));
       for (const t of openTabs) tidSeq = Math.max(tidSeq, Number(t.tid.slice(1)) || 0);
-      settingsOpen = Boolean(s.settings);
-      if (openTabs.length || settingsOpen) {
+      if (openTabs.length) {
         let want = s.active;
-        if (want === 'settings') { if (!settingsOpen) want = 'home'; }
+        if (want === 'settings') want = 'home';              // sessions saved by older versions may say Settings
         else if (typeof want === 'string' && !tabById(want)) want = openTabs.find((t) => t.app === want)?.tid || 'home';
         activate(want);
         toast(protectionState() === 'waiting' ? 'Reopened your tabs. Click anywhere to switch on the close warning, and open your files again if an app starts empty.' : 'Reopened your tabs. Open your files again if an app starts empty.');
