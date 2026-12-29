@@ -41,6 +41,7 @@
   let apps = [];
   let categories = {};         // group name -> colour chosen by the owner
   let site = { contact: null };
+  let hub = {};                // the hub's own version, and why it was built
   let openTabs = [];           // open tabs in order: { tid, app, num }. The same app can be open more than once.
   let tidSeq = 0;
   const lastTab = {};          // app id -> the tab of that app used most recently
@@ -132,16 +133,24 @@
     const bar = $('#updateBanner');
     if (!msgs.length) { bar.hidden = true; return; }
     const shown = msgs.slice(0, 3).join(', ') + (msgs.length > 3 ? ` and ${msgs.length - 3} more` : '');
-    $('#updateText').textContent = `${shown}. ${frames.size ? 'Save your work, then refresh' : 'Refresh'} to load the changes.`;
+    $('#updateText').textContent = `${shown}. ${frames.size ? 'Open tabs keep working on the version they started with. Save your work, then refresh' : 'Refresh'} to load the changes.`;
     bar.hidden = false;
   }
   $('#refreshBtn').addEventListener('click', () => location.reload());
   $('#dismissBtn').addEventListener('click', () => { baseline = snapshot(); $('#updateBanner').hidden = true; });
 
+  // Tells the server which versions are open here, so it does not remove their files.
+  function appsUrl() {
+    const open = [...new Set(openTabs.filter((t) => frames.has(t.tid) && t.build).map((t) => `${t.app}@${t.build}`))];
+    return open.length ? `/api/apps?open=${encodeURIComponent(open.join(','))}` : '/api/apps';
+  }
+  // Also while this page is in the background, when the list itself is not refreshed.
+  setInterval(() => { if (document.hidden && frames.size) fetch(appsUrl(), { cache: 'no-store' }).catch(() => {}); }, 10 * 60 * 1000);
+
   async function loadApps() {
     let data;
     try {
-      const res = await fetch('/api/apps', { cache: 'no-store' });
+      const res = await fetch(appsUrl(), { cache: 'no-store' });
       if (!res.ok) throw new Error();
       data = await res.json();
     } catch {
@@ -152,6 +161,8 @@
     apps = data.apps || [];
     categories = data.categories || {};
     site = data.site || { contact: null };
+    hub = data.hub || {};
+    renderAbout();
     for (const a of apps) if (a.updating && !jobs.has(a.id)) trackJob(a.id, a.name, 'update', a.version); // an update is running right now
     checkForChanges();
     const sig = JSON.stringify([apps, categories, site]);
@@ -193,13 +204,26 @@
     const groups = new Map();
     for (const a of apps) { const c = a.category || 'Other'; if (!groups.has(c)) groups.set(c, []); groups.get(c).push(a); }
     if (!groups.size) {
-      $('#groups').replaceChildren(h('p', { class: 'empty', text: 'No apps are installed yet. If you run this server, use Manage to add one. New installs can take a minute to download.' }));
+      $('#groups').replaceChildren(h('p', { class: 'empty', text: 'No apps are installed yet. If you run this server, sign in under Settings to add one. New installs can take a minute to download.' }));
       return;
     }
     $('#groups').replaceChildren(...catOrder(groups.keys()).map((cat) =>
       paint(h('section', { class: 'group' },
         h('h2', {}, h('span', { class: 'dot' }), cat),
         h('div', { class: 'tiles' }, groups.get(cat).map(tile))), cat)));
+  }
+
+  // Settings → About this hub
+  const BUILD_REASON = {
+    update: 'A new version of the hub, with changes to the hub itself.',
+    weekly: 'The weekly security refresh. The hub itself is unchanged. It was rebuilt so the system software underneath it (Alpine Linux and Node.js) has the latest security fixes.',
+    manual: 'A rebuild started by hand.',
+    local: 'Built or run from source, not from the published image.',
+  };
+  function renderAbout() {
+    $('#aboutVersion').textContent = hub.version || 'Unknown';
+    $('#aboutBuilt').textContent = fmtDate(hub.builtAt) || 'Unknown';
+    $('#aboutReason').textContent = BUILD_REASON[hub.reason] || 'Unknown';
   }
 
   function renderContact() {
@@ -246,6 +270,7 @@
   const TOOL = [['path', { d: 'M14.7 6.3a4 4 0 0 0-5.4 5.2L4 16.8V20h3.2l5.3-5.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z' }]];
   const CHAT = [['path', { d: 'M5 6h14a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-8l-4 3.5V16H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z' }]];
   const STORE = [['path', { d: 'M5 8h14l-1 11a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1z' }], ['path', { d: 'M9 8V7a3 3 0 0 1 6 0v1' }]];
+  const SAVE = [['path', { d: 'M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14' }]];
   const SIGNOUT = [['path', { d: 'M9 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3M15 8l4 4-4 4M19 12H9' }]];
 
   function appIcon(a, size, cls = 'ico') {
@@ -326,7 +351,7 @@
     $('#appbarInfo').replaceChildren(
       appIcon(a, 20, 'bico'),
       h('span', { class: 'nm', text: a.name + (!doc && t.num > 1 ? ` ${t.num}` : '') }),
-      a.version ? h('span', { class: 'ver', text: a.version }) : null,
+      t.version || a.version ? h('span', { class: 'ver', text: t.version || a.version, title: t.version && t.version !== a.version ? `${a.version} is installed. Refresh the page to use it.` : null }) : null,
       doc ? h('span', { class: 'doc', text: doc }) : null);
     $('#appbarClose').setAttribute('aria-label', `Close ${label}`);
     $('#appbarClose').title = `Close ${label}`;
@@ -424,7 +449,11 @@
     const f = frames.get(active);
     problems.delete(active); renderProblem();
     const tt = activeTab(); if (tt) { tt.title = ''; renderTabs(); renderAppBar(); }
-    if (f) { try { f.contentWindow.location.reload(); } catch { f.src = f.src; } }
+    if (f && tt) {                              // reloading also moves the tab to the newest installed version
+      const src = frameSrc(tt); renderAppBar();
+      if (f.getAttribute('src') !== src) f.setAttribute('src', src);
+      else { try { f.contentWindow.location.reload(); } catch { f.setAttribute('src', src); } }
+    }
   });
 
   function onFrameLoad(id, appId, f) {            // id is the tab, appId the app it runs
@@ -447,7 +476,7 @@
         const recent = (data.missing || []).filter((m) => m.ageSec <= (Date.now() - openedAt) / 1000 + 3);
         if (recent.length) {
           const more = recent.length > 1 ? ` and ${recent.length - 1} more` : '';
-          setProblem(id, `It asked for a file this server doesn’t have: ${recent[0].path}${more}. That is a packaging problem in this release of the app, not something wrong with your device. The site owner can choose another version in Manage.`);
+          setProblem(id, `It asked for a file this server doesn’t have: ${recent[0].path}${more}. That is a packaging problem in this release of the app, not something wrong with your device. The site owner can choose another version in Settings.`);
           return;
         }
       } catch { /* offline: fall through to the error check */ }
@@ -460,6 +489,12 @@
   }
 
   // ---------- opening, switching, closing ----------
+  // A tab stays on the version it started with until it is reloaded, even if the app is updated meanwhile.
+  function frameSrc(t) {
+    const a = appById(t.app);
+    t.build = (a && a.build) || null; t.version = (a && a.version) || null;
+    return t.build ? `/apps/${t.app}/@${encodeURIComponent(t.build)}/` : `/apps/${t.app}/`;
+  }
   function makeFrame(t) {
     const a = appById(t.app);
     const f = h('iframe', {
@@ -479,7 +514,7 @@
     $('#frames').append(vp);
     layoutAll();
     // Start loading on the next frame so the click that opened the tab returns immediately.
-    requestAnimationFrame(() => { f.setAttribute('src', `/apps/${t.app}/`); });
+    requestAnimationFrame(() => { f.setAttribute('src', frameSrc(t)); });
     return f;
   }
   function dropFrame(id) {
@@ -689,7 +724,12 @@
 
   $('#fitPref').addEventListener('change', (e) => { prefs.fit = e.target.checked; store.set('fit', prefs.fit); layoutAll(); });
 
-  function saveSession() { if (prefs.restore) store.set('session', { tabs: openTabs.map((t) => ({ tid: t.tid, app: t.app, num: t.num, title: t.title || '' })), active, seq: tidSeq, settings: settingsOpen }); }
+  // Only app tabs are remembered. Settings is never reopened by itself; if you leave it open, the next visit resumes on the tab you came from.
+  function saveSession() {
+    if (!prefs.restore) return;
+    const resume = active === 'settings' ? (tabById(beforeSettings) ? beforeSettings : 'home') : active;
+    store.set('session', { tabs: openTabs.map((t) => ({ tid: t.tid, app: t.app, num: t.num, title: t.title || '' })), active: resume, seq: tidSeq });
+  }
 
   window.addEventListener('beforeunload', (e) => {
     if (!prefs.warn || !frames.size) return undefined;
@@ -765,7 +805,7 @@
   }
 
   // ---------- Settings screen: preferences for everyone, admin tools behind a sign-in ----------
-  const ADMIN_PAGES = ['apps', 'store', 'addapp', 'groups', 'footer'];
+  const ADMIN_PAGES = ['apps', 'store', 'addapp', 'groups', 'footer', 'backup'];
   const SET_PAGES = [
     { id: 'prefs', group: 'General', label: 'Preferences', icon: SLIDERS },
     { id: 'help-using', group: 'Help and support', label: 'Using the apps', icon: INFO },
@@ -773,12 +813,14 @@
     { id: 'help-adding', group: 'Help and support', label: 'Adding apps', icon: PLUS },
     { id: 'help-limits', group: 'Help and support', label: 'Limits and privacy', icon: LOCK },
     { id: 'help-support', group: 'Help and support', label: 'Contact support', icon: CHAT },
+    { id: 'about', group: 'Help and support', label: 'About this hub', icon: INFO },
     { id: 'signin', group: 'Admin', label: 'Admin sign-in', icon: LOCK, when: 'out' },
     { id: 'apps', group: 'Admin', label: 'Apps', icon: GRID, when: 'in' },
     { id: 'store', group: 'Admin', label: 'App store', icon: STORE, when: 'in' },
     { id: 'addapp', group: 'Admin', label: 'Add or edit an app', icon: PLUS, when: 'in' },
     { id: 'groups', group: 'Admin', label: 'Groups', icon: FOLDER, when: 'in' },
     { id: 'footer', group: 'Admin', label: 'Home page footer', icon: LAYOUT, when: 'in' },
+    { id: 'backup', group: 'Admin', label: 'Backup and restore', icon: SAVE, when: 'in' },
   ];
   let adminShown = false;
 
@@ -1241,6 +1283,34 @@
     } catch (e) { $('#siteErr').textContent = e.message; }
   });
 
+  // ---------- backup and restore ----------
+  $('#backupBtn').addEventListener('click', async () => {
+    try {
+      const data = await api('/api/admin/backup');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      const d = new Date();
+      const day = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+      const link = h('a', { href: url, download: `artcraft-hub-backup-${day}.json` });
+      document.body.append(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e) { toast(e.message); }
+  });
+  $('#restoreBtn').addEventListener('click', async () => {
+    const err = $('#restoreErr'); err.textContent = '';
+    const file = $('#restoreFile').files[0];
+    if (!file) { err.textContent = 'Choose a backup file first.'; return; }
+    let backup;
+    try { backup = JSON.parse(await file.text()); } catch { err.textContent = 'This is not an ArtCraft Hub backup file.'; return; }
+    const removeOthers = $('#restoreOnly').checked;
+    if (!confirm(`Restore from ${file.name}?\n\nApps, groups and the footer in the backup replace the ones here with the same name.${removeOthers ? '\n\nApps that are not in the backup will be REMOVED.' : ' Other apps are left alone.'}`)) return;
+    try {
+      const res = await api('/api/admin/restore', { method: 'POST', body: JSON.stringify({ backup, removeOthers }) });
+      $('#restoreFile').value = ''; $('#restoreOnly').checked = false;
+      toast(`Restored ${res.restored} app${res.restored === 1 ? '' : 's'}${res.removed ? `, removed ${res.removed}` : ''}.`);
+      lastSig = ''; await loadApps(); showSettingsPage('apps');
+    } catch (e) { err.textContent = e.message; }
+  });
+
   // ---------- start ----------
   (async () => {
     showStorageNote(); renderProtection();
@@ -1252,10 +1322,9 @@
       openTabs = s.tabs.map((x) => (typeof x === 'string' ? { app: x } : x)).filter((x) => x && appById(x.app))
         .map((x) => ({ tid: typeof x.tid === 'string' && /^t\d+$/.test(x.tid) ? x.tid : `t${++tidSeq}`, app: x.app, num: Number(x.num) || 1, title: typeof x.title === 'string' ? x.title.slice(0, 200) : '', stale: Boolean(x.title) }));
       for (const t of openTabs) tidSeq = Math.max(tidSeq, Number(t.tid.slice(1)) || 0);
-      settingsOpen = Boolean(s.settings);
-      if (openTabs.length || settingsOpen) {
+      if (openTabs.length) {
         let want = s.active;
-        if (want === 'settings') { if (!settingsOpen) want = 'home'; }
+        if (want === 'settings') want = 'home';              // sessions saved by older versions may say Settings
         else if (typeof want === 'string' && !tabById(want)) want = openTabs.find((t) => t.app === want)?.tid || 'home';
         activate(want);
         toast(protectionState() === 'waiting' ? 'Reopened your tabs. Click anywhere to switch on the close warning, and open your files again if an app starts empty.' : 'Reopened your tabs. Open your files again if an app starts empty.');

@@ -1,21 +1,63 @@
 name: Build image
 
+# Every run publishes ONE new version, tested first. There are three reasons it runs:
+#
+#   update   You changed the hub's files.
+#   weekly   Every Monday. The hub itself is unchanged, but Alpine Linux and Node.js underneath
+#            it get security fixes, and an image only picks those up when it is rebuilt.
+#   manual   You pressed "Run workflow".
+#
+# Version numbers (x.y.z): you set them in the VERSION file. A build looks up the last version
+# published and may only raise the last number itself. See scripts/next-version.js.
+
 on:
   push:
     branches: [main]
+    paths-ignore: # these are not part of the image, so changing them does not publish an update
+      - "**.md"
+      - "docs/**"
+      - "test/**"
+      - "scripts/**"
+      - ".github/**"
+      - "templates.json"
+      - "docker-compose.yml"
   schedule:
-    - cron: "0 4 * * 1"
+    - cron: "0 4 * * 1" # Mondays at 04:00 UTC
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # to publish the release notes that say why each version was made
   packages: write
+
+concurrency: # one at a time, so two builds never pick the same number
+  group: build-image
+  cancel-in-progress: false
 
 jobs:
   image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'main' || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check for files in the wrong place
+        run: |
+          for f in app.js app.css bridge.js quiet.js theme-init.js; do
+            if [ -e "$f" ]; then echo "::error file=$f::$f is in the top folder, where it does nothing. Put it in public/_hub/ and delete this copy."; bad=1; fi
+          done
+          if [ -e index.html ]; then echo "::error file=index.html::index.html is in the top folder, where it does nothing. Put it in public/ and delete this copy."; bad=1; fi
+          test -z "${bad:-}"
+
+      - name: Test the hub
+        run: |
+          for f in server.js public/_hub/*.js; do node --check "$f"; done
+          node --test test/*.test.js
+
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -23,11 +65,78 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Name the image after the repository
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - uses: docker/build-push-action@v6
+
+      - name: Choose the version number
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          git ls-remote --tags --refs origin | sed 's|.*refs/tags/||' > "$RUNNER_TEMP/published"
+          PREVIOUS=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' "$RUNNER_TEMP/published" | sort -V | tail -1 || true)
+          VERSION=$(node scripts/next-version.js < "$RUNNER_TEMP/published")
+          # Also skip any number that was pushed as an image but never got its release.
+          while docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; do
+            echo "$VERSION" >> "$RUNNER_TEMP/published"
+            VERSION=$(node scripts/next-version.js < "$RUNNER_TEMP/published")
+          done
+          case "$GITHUB_EVENT_NAME" in
+            schedule) REASON=weekly ;;
+            push) REASON=update ;;
+            *) REASON=manual ;;
+          esac
+          {
+            echo "IMAGE=$IMAGE"
+            echo "VERSION=$VERSION"
+            echo "PREVIOUS=$PREVIOUS"
+            echo "REASON=$REASON"
+            echo "BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
+          echo "Last published: ${PREVIOUS:-none}. This build: $VERSION ($REASON)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build a test copy
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          pull: true
+          load: true
+          tags: hub-check:latest
+          build-args: |
+            HUB_VERSION=${{ env.VERSION }}
+            HUB_BUILD_REASON=${{ env.REASON }}
+            HUB_BUILT_AT=${{ env.BUILT_AT }}
+
+      - name: Start the test copy and check it works
+        run: sh scripts/check-image.sh hub-check:latest "$VERSION"
+
+      - name: Build for every platform and publish
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
-          tags: ${{ env.IMAGE }}:latest
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: |
+            HUB_VERSION=${{ env.VERSION }}
+            HUB_BUILD_REASON=${{ env.REASON }}
+            HUB_BUILT_AT=${{ env.BUILT_AT }}
+
+      - name: Publish release notes saying why
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$REASON" in
+            weekly)
+              TITLE="$VERSION: weekly security refresh"
+              echo "**The hub itself has not changed.** This is the regular Monday rebuild, so the system software underneath the hub (Alpine Linux and Node.js) has the latest security fixes. Only the last number of the version goes up." > notes.md ;;
+            manual)
+              TITLE="$VERSION: manual rebuild"
+              echo "A rebuild started by hand." > notes.md ;;
+            *)
+              TITLE="$VERSION: hub update"
+              echo "Changes to the hub itself." > notes.md
+              if [ -n "$PREVIOUS" ]; then printf '\n[See what changed](%s/%s/compare/%s...v%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PREVIOUS" "$VERSION" >> notes.md; fi ;;
+          esac
+          printf '\nImage: `%s:%s`\n' "$IMAGE" "$VERSION" >> notes.md
+          gh release create "v$VERSION" --target "$(git rev-parse HEAD)" --title "$TITLE" --notes-file notes.md

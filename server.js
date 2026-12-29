@@ -30,6 +30,8 @@ const KEEP_VERSIONS = Math.max(1, Number(process.env.KEEP_VERSIONS) || 2);
 const MAX_ZIP_BYTES = (Number(process.env.MAX_ZIP_MB) || 400) * 1024 * 1024;
 const ISOLATE = process.env.CROSS_ORIGIN_ISOLATION === '1'; // COOP/COEP, only if an app needs threads
 const QUIET_APPS = process.env.QUIET_APPS !== '0';          // hide routine log/info/debug chatter from apps
+const HOLD_HOURS = 48;                                      // a version still open in someone's tab is kept this long after it was last seen
+const MAX_HELD = 3;                                         // ...but never more than this many on top of KEEP_VERSIONS
 const MAX_TRIES = 4;                                        // releases tried per check before giving up
 const DEFAULT_PATTERN = '-web-.*\\.zip$';
 
@@ -37,13 +39,20 @@ const APPS_FILE = path.join(DATA_DIR, 'apps.json');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const APPS_DIR = path.join(DATA_DIR, 'apps');
 const TMP_DIR = path.join(DATA_DIR, 'tmp');
-const CATS_FILE = path.join(DATA_DIR, 'categories.json');    // group colours chosen in Manage
+const CATS_FILE = path.join(DATA_DIR, 'categories.json');    // group colours chosen in Settings
 const SEEN_FILE = path.join(DATA_DIR, 'defaults-seen.json'); // default apps this install has already been offered
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');  // home page footer contact
 const STORE_FILE = path.join(DATA_DIR, 'store.json');        // the app store catalog, refreshed from the official launcher
 const STORE_ICONS = path.join(DATA_DIR, 'store-icons');
 const LEGACY_DEFAULT_IDS = ['wordcraft', 'gridcraft', 'deckcraft', 'pdfcraft', 'designcraft']; // shipped before defaults sync
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+
+// Which build of the hub this is. The image build sets these (see .github/workflows/docker.yml).
+const HUB = {
+  version: process.env.HUB_VERSION || (() => { try { return fs.readFileSync(path.join(__dirname, 'VERSION'), 'utf8').trim(); } catch { return ''; } })(),
+  reason: process.env.HUB_BUILD_REASON || 'local', // 'update', 'weekly', 'manual' or 'local'
+  builtAt: process.env.HUB_BUILT_AT || null,
+};
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -202,15 +211,29 @@ function pickAsset(assets, custom) {
   return score(zips[0].name) > 0 || zips.length === 1 ? zips[0] : null;
 }
 
+// Returns the SHA-256 of what was downloaded.
 async function download(url, dest) {
   const res = await fetch(url, { headers: { 'User-Agent': 'artcraft-hub' }, signal: AbortSignal.timeout(15 * 60_000) });
   if (!res.ok || !res.body) throw new Error(`Download failed (HTTP ${res.status}).`);
   const len = Number(res.headers.get('content-length') || 0);
   if (len > MAX_ZIP_BYTES) throw new BadRelease(`The download is ${(len / 1048576) | 0} MB, over the ${MAX_ZIP_BYTES / 1048576} MB limit.`);
   let seen = 0;
+  const hash = crypto.createHash('sha256');
   const body = Readable.fromWeb(res.body);
-  body.on('data', (c) => { seen += c.length; if (seen > MAX_ZIP_BYTES) body.destroy(new BadRelease('The download exceeded the size limit.')); });
+  body.on('data', (c) => { hash.update(c); seen += c.length; if (seen > MAX_ZIP_BYTES) body.destroy(new BadRelease('The download exceeded the size limit.')); });
   await pipeline(body, fs.createWriteStream(dest));
+  return hash.digest('hex');
+}
+// GitHub publishes a SHA-256 for newer release files. When there is one, the download must match it.
+// A mismatch is retried once and is not held against the release, because it usually means a damaged transfer.
+async function downloadVerified(asset, dest) {
+  const want = (/^sha256:([0-9a-f]{64})$/i.exec(asset.digest || '') || [])[1]?.toLowerCase();
+  for (let attempt = 1; ; attempt++) {
+    const got = await download(asset.browser_download_url, dest);
+    if (!want || got === want) return;
+    if (attempt === 2) throw new Error(`${asset.name} did not match the checksum GitHub lists for it, so it was not installed. The hub will try again at the next check.`);
+    log(`${asset.name}: checksum mismatch, downloading again`);
+  }
 }
 const run = (cmd, args) => new Promise((resolve, reject) =>
   execFile(cmd, args, { maxBuffer: 1 << 20 }, (err, out, errOut) => (err
@@ -327,6 +350,40 @@ async function precompress(dir) {
   }
 }
 
+// ---------- installed versions, and which ones are still open somewhere ----------
+// Every tab runs from its own version's folder (/apps/<id>/@<build>/), so an update never swaps
+// files underneath an open app. Old versions are removed once nobody has them open.
+const BUILD_RE = /^[A-Za-z0-9_][A-Za-z0-9._~-]{0,199}$/;
+const STARTED = Date.now();
+const inUse = new Map(); // "<id>/<build>" -> when a tab last had it open. Memory only.
+const markInUse = (id, build) => inUse.set(`${id}/${build}`, Date.now());
+const buildDir = (id, build) => path.join(APPS_DIR, id, 'versions', build);
+function currentBuild(id) {
+  try { return path.basename(fs.readlinkSync(path.join(APPS_DIR, id, 'current'))); } catch { return null; }
+}
+// The page says which versions its tabs are running: ?open=wordcraft@v1.2.0,gridcraft@v0.9
+function noteOpenTabs(list) {
+  for (const item of String(list || '').split(',').slice(0, 50)) {
+    const [id, build] = item.split('@');
+    if (ID_RE.test(id) && BUILD_RE.test(build || '') && fs.existsSync(buildDir(id, build))) markInUse(id, build);
+  }
+}
+async function pruneVersions(id) {
+  const dir = path.join(APPS_DIR, id, 'versions');
+  const names = await fsp.readdir(dir).catch(() => []);
+  const cur = currentBuild(id);
+  const dirs = await Promise.all(names.map(async (n) => ({ n, t: (await fsp.stat(path.join(dir, n))).mtimeMs })));
+  dirs.sort((a, b) => (b.n === cur) - (a.n === cur) || b.t - a.t);
+  let held = 0;
+  for (const d of dirs.slice(KEEP_VERSIONS)) {
+    // After a restart nothing is known about open tabs yet, so every version counts as just seen.
+    const seen = inUse.get(`${id}/${d.n}`) || STARTED;
+    if (Date.now() - seen < HOLD_HOURS * 3_600_000 && held < MAX_HELD) { held++; continue; }
+    inUse.delete(`${id}/${d.n}`);
+    await fsp.rm(path.join(dir, d.n), { recursive: true, force: true });
+  }
+}
+
 // ---------- installing one release ----------
 // What each app is doing right now, so the page can show progress. Memory only.
 const activity = new Map(); // id -> { phase: 'checking' | 'downloading' | 'installing', tag }
@@ -339,7 +396,7 @@ async function installRelease(app, rel) {
     const zipPath = path.join(work, 'asset.zip');
     log(`[${app.id}] downloading ${rel.tag} (${rel.pick.name})`);
     setPhase(app.id, 'downloading', rel.tag);
-    await download(rel.pick.browser_download_url, zipPath);
+    await downloadVerified(rel.pick, zipPath);
     setPhase(app.id, 'installing', rel.tag);
 
     const extracted = path.join(work, 'x');
@@ -353,26 +410,25 @@ async function installRelease(app, rel) {
     if (missing.length) throw new BadRelease(describeMissing(missing));
     await precompress(siteRoot);
 
-    const safeTag = rel.tag.replace(/[^A-Za-z0-9._-]/g, '_');
+    // An installed folder is never overwritten, because someone may have it open. Installing
+    // the same version again goes in a new folder next to it.
     const base = path.join(APPS_DIR, app.id);
-    const dest = path.join(base, 'versions', safeTag);
+    let build = rel.tag.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_');
+    if (fs.existsSync(path.join(base, 'versions', build))) build += `~${Date.now().toString(36)}`;
+    const dest = path.join(base, 'versions', build);
     await fsp.mkdir(path.join(base, 'versions'), { recursive: true });
-    await fsp.rm(dest, { recursive: true, force: true });
     await fsp.rename(siteRoot, dest).catch(async () => { await fsp.cp(siteRoot, dest, { recursive: true }); });
     const stamp = new Date();
     await fsp.utimes(dest, stamp, stamp); // unzip keeps the zip's old dates; pruning sorts by this
 
     const current = path.join(base, 'current');
     const link = `${current}.new`;
+    const previous = currentBuild(app.id);
     await fsp.rm(link, { force: true });
-    await fsp.symlink(path.join('versions', safeTag), link);
+    await fsp.symlink(path.join('versions', build), link);
     await fsp.rename(link, current); // atomic swap
 
-    const versionsDir = path.join(base, 'versions');
-    const dirs = await Promise.all((await fsp.readdir(versionsDir)).map(async (n) =>
-      ({ n, t: (await fsp.stat(path.join(versionsDir, n))).mtimeMs })));
-    dirs.sort((a, b) => b.t - a.t);
-    for (const d of dirs.slice(KEEP_VERSIONS)) await fsp.rm(path.join(versionsDir, d.n), { recursive: true, force: true });
+    if (previous) markInUse(app.id, previous); // tabs that are open right now are on this one
   } finally {
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
   }
@@ -539,11 +595,16 @@ async function ensureIcon(app, { force = false } = {}) {
 
 // ---------- checking and updating an app ----------
 const installing = new Set();
+const queued = new Map(); // id -> options for one more run, when a change arrives while the app is busy
 
 // opts.installLatest: install the newest working release now, even if auto-update is off.
 // opts.reinstall:     the app's settings changed, so install again from scratch.
+// opts.queue:         if the app is busy, run once more as soon as it has finished.
 async function syncApp(app, opts = {}) {
-  if (installing.has(app.id)) return 'busy';
+  if (installing.has(app.id)) {
+    if (opts.queue) queued.set(app.id, { ...queued.get(app.id), ...opts });
+    return 'busy';
+  }
   installing.add(app.id);
   setPhase(app.id, 'checking');
   const st = (state[app.id] ||= {});
@@ -606,8 +667,14 @@ async function syncApp(app, opts = {}) {
     log(`[${app.id}] ${err.message}`);
     return 'error';
   } finally {
+    await pruneVersions(app.id).catch((err) => log(`[${app.id}] could not tidy old versions: ${err.message}`));
     installing.delete(app.id);
     activity.delete(app.id);
+    const again = queued.get(app.id);
+    queued.delete(app.id);
+    const now = apps.find((a) => a.id === app.id);
+    if (!now) await fsp.rm(path.join(APPS_DIR, app.id), { recursive: true, force: true }).catch(() => {}); // removed while it was busy
+    else if (again) syncApp(now, again);
     await saveState().catch(() => {});
   }
 }
@@ -860,7 +927,7 @@ const publicView = (a) => {
   const s = state[a.id] || {};
   return {
     id: a.id, name: a.name, category: a.category, description: a.description,
-    version: s.version || null, updatedAt: s.installedAt || null,
+    version: s.version || null, build: currentBuild(a.id), updatedAt: s.installedAt || null,
     icon: Boolean(findIcon(a.id)), iconV: s.iconAt || 0,
     updateAvailable: updateAvailable(a.id), latest: s.latest || null,
     // true only while a new version is downloading or being installed, not during a routine check
@@ -892,15 +959,96 @@ async function authorised(req, res) {
   sendJson(res, 401, { error: 'Wrong admin token.' });
   return false;
 }
-function readBody(req) {
+function readBody(req, limit = 16_384) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 16_384) { reject(new Error('Request too large.')); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('Request too large.')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch { reject(new Error('Invalid JSON.')); } });
     req.on('error', reject);
   });
 }
 const BAD_NAMES = ['__proto__', 'constructor', 'prototype'];
+
+// Checks one app's details, from the form or from a backup. Gives back { app } or { error }.
+function cleanApp(b) {
+  const repo = normaliseRepo(b.repo);
+  if (!repo) return { error: 'Enter a GitHub repository like owner/name or a github.com link.' };
+  const repoName = repo.split('/')[1].toLowerCase();
+  const id = cleanText(b.id || repoName, 40).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!ID_RE.test(id)) return { error: 'The app id may only contain letters, numbers and hyphens.' };
+  if (b.assetPattern) { try { new RegExp(String(b.assetPattern)); } catch { return { error: 'The release file pattern is not a valid regular expression.' }; } }
+  const icon = safeIconUrl(b.iconUrl);
+  if (icon === null) return { error: 'The icon address must be a public https:// link.' };
+  return { app: {
+    id, repo,
+    name: cleanText(b.name, 60) || repoName,
+    category: cleanText(b.category, 30) || 'Other',
+    description: cleanText(b.description, 160),
+    assetPattern: cleanText(b.assetPattern, 120) || undefined,
+    iconUrl: icon || undefined,
+    autoUpdate: b.autoUpdate === false ? false : undefined,
+    pin: cleanText(b.pin, 100) || undefined,
+  } };
+}
+// Adds an app or changes the one with the same id. `sync` says what has to be installed, if anything.
+async function putApp(next) {
+  const existing = apps.find((a) => a.id === next.id);
+  if (!existing) { apps.push(next); return { app: next, sync: { reinstall: true, queue: true } }; }
+  const before = { ...existing };
+  if (before.repo !== next.repo) { delete state[next.id]; await fsp.rm(path.join(APPS_DIR, next.id), { recursive: true, force: true }); }
+  else if (before.assetPattern !== next.assetPattern) delete (state[next.id] || {}).bad;
+  Object.assign(existing, next);
+  let sync = null;
+  if (before.repo !== next.repo || before.assetPattern !== next.assetPattern || !isInstalled(next.id)) sync = { reinstall: true, queue: true };
+  else if (before.pin !== next.pin || before.autoUpdate !== next.autoUpdate) sync = { queue: true };
+  if (sync?.reinstall !== true && before.iconUrl !== next.iconUrl) ensureIcon(existing, { force: true }).then(() => saveState().catch(() => {}));
+  return { app: existing, sync };
+}
+
+// ---------- backup and restore ----------
+// The setup only: no admin token, no GitHub token, and no visitors' files (the server never has those).
+const BACKUP_KIND = 'artcraft-hub-backup';
+const backupView = () => ({
+  kind: BACKUP_KIND, format: 1, hubVersion: HUB.version, createdAt: new Date().toISOString(),
+  apps, categories: catsView(), settings: { ...settings },
+});
+async function restoreBackup(b, removeOthers) {
+  if (!b || b.kind !== BACKUP_KIND || !Array.isArray(b.apps)) return { error: 'This is not an ArtCraft Hub backup file.' };
+  if (b.format !== 1) return { error: 'This backup was made by a newer version of the hub. Update the hub first.' };
+  if (b.apps.length > 500) return { error: 'This backup lists too many apps.' };
+  // Everything is checked before anything is changed.
+  const list = [];
+  for (const raw of b.apps) {
+    const { app, error } = cleanApp(raw && typeof raw === 'object' ? raw : {});
+    if (error) return { error: `Nothing was restored. Problem with ${cleanText(raw?.name || raw?.id, 60) || 'an app'} in the backup: ${error}` };
+    if (list.some((x) => x.id === app.id)) return { error: `Nothing was restored. The backup lists ${app.id} twice.` };
+    list.push(app);
+  }
+  const footer = b.settings && typeof b.settings === 'object' ? b.settings : null;
+  const contact = footer ? normaliseContact(footer.contact) : null;
+  if (footer && !contact) return { error: 'Nothing was restored. The footer contact in the backup is not valid.' };
+
+  const removed = removeOthers ? apps.filter((a) => !list.some((x) => x.id === a.id)) : [];
+  if (removed.length) {
+    apps = apps.filter((a) => !removed.includes(a));
+    for (const a of removed) {
+      delete state[a.id]; missingLog.delete(a.id); queued.delete(a.id);
+      await fsp.rm(path.join(APPS_DIR, a.id), { recursive: true, force: true });
+    }
+  }
+  const jobs = [];
+  for (const next of list) { const { app, sync } = await putApp(next); if (sync) jobs.push([app, sync]); }
+  const colours = b.categories && typeof b.categories === 'object' ? b.categories : {};
+  for (const [name, colour] of Object.entries(colours)) {
+    if (cleanText(name, 30) === name && name && !BAD_NAMES.includes(name) && HEX_RE.test(String(colour))) categories[name] = String(colour).toLowerCase();
+  }
+  if (footer) settings = { contactEnabled: Boolean(footer.contactEnabled && contact.value), contact: contact.value, contactKind: contact.kind, contactLabel: cleanText(footer.contactLabel, 80) };
+  await Promise.all([saveApps(), saveState(), saveCategories(), saveSettings()]);
+  await pruneCategories();
+  // One after another, so a small server is not asked to unpack everything at once.
+  (async () => { for (const [app, sync] of jobs) if (apps.includes(app)) await syncApp(app, sync); })().catch((err) => log(`restore: ${err.message}`));
+  return { restored: list.length, removed: removed.length, installing: jobs.length };
+}
 
 async function handleAdmin(req, res, url) {
   if (!(await authorised(req, res))) return;
@@ -912,44 +1060,22 @@ async function handleAdmin(req, res, url) {
     }
 
     if (what === 'apps' && !id && req.method === 'POST') {
-      const b = await readBody(req);
-      const repo = normaliseRepo(b.repo);
-      if (!repo) return sendJson(res, 400, { error: 'Enter a GitHub repository like owner/name or a github.com link.' });
-      const repoName = repo.split('/')[1].toLowerCase();
-      const newId = cleanText(b.id || repoName, 40).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
-      if (!ID_RE.test(newId)) return sendJson(res, 400, { error: 'The app id may only contain letters, numbers and hyphens.' });
-      if (b.assetPattern) { try { new RegExp(String(b.assetPattern)); } catch { return sendJson(res, 400, { error: 'The release file pattern is not a valid regular expression.' }); } }
-      const icon = safeIconUrl(b.iconUrl);
-      if (icon === null) return sendJson(res, 400, { error: 'The icon address must be a public https:// link.' });
-      const existing = apps.find((a) => a.id === newId);
-      const next = {
-        id: newId, repo,
-        name: cleanText(b.name, 60) || repoName,
-        category: cleanText(b.category, 30) || 'Other',
-        description: cleanText(b.description, 160),
-        assetPattern: cleanText(b.assetPattern, 120) || undefined,
-        iconUrl: icon || undefined,
-        autoUpdate: existing ? existing.autoUpdate : undefined,
-        pin: existing ? existing.pin : undefined,
-      };
-      const before = existing ? { ...existing } : null;
-      if (existing) {
-        if (existing.repo !== repo) { delete state[newId]; await fsp.rm(path.join(APPS_DIR, newId), { recursive: true, force: true }); }
-        else if (existing.assetPattern !== next.assetPattern) delete (state[newId] || {}).bad;
-        Object.assign(existing, next);
-      } else apps.push(next);
+      const { app: next, error } = cleanApp(await readBody(req));
+      if (error) return sendJson(res, 400, { error });
+      const existing = apps.find((a) => a.id === next.id);
+      next.autoUpdate = existing ? existing.autoUpdate : undefined;
+      next.pin = existing ? existing.pin : undefined;
+      const { app, sync } = await putApp(next);
       await saveApps();
       await pruneCategories();
-      const app = existing || next;
-      if (!existing || before.repo !== repo || (before && before.assetPattern !== next.assetPattern) || !isInstalled(newId)) syncApp(app, { reinstall: true });
-      else if (before && before.iconUrl !== next.iconUrl) ensureIcon(app, { force: true }).then(() => saveState().catch(() => {}));
+      if (sync) syncApp(app, sync);
       return sendJson(res, 202, { app: adminView(app) });
     }
 
     if (what === 'apps' && id && !action && req.method === 'DELETE') {
       if (!ID_RE.test(id) || !apps.some((a) => a.id === id)) return sendJson(res, 404, { error: 'No such app.' });
       apps = apps.filter((a) => a.id !== id);
-      delete state[id]; missingLog.delete(id);
+      delete state[id]; missingLog.delete(id); queued.delete(id);
       await Promise.all([saveApps(), saveState()]);
       await pruneCategories();
       await fsp.rm(path.join(APPS_DIR, id), { recursive: true, force: true });
@@ -959,7 +1085,7 @@ async function handleAdmin(req, res, url) {
     if (what === 'apps' && id && action === 'update' && req.method === 'POST') {
       const app = apps.find((a) => a.id === id);
       if (!app) return sendJson(res, 404, { error: 'No such app.' });
-      syncApp(app, { installLatest: !app.pin });
+      syncApp(app, { installLatest: !app.pin, queue: true });
       return sendJson(res, 202, { ok: true });
     }
 
@@ -973,7 +1099,7 @@ async function handleAdmin(req, res, url) {
         app.pin = tag || undefined;
       }
       await saveApps();
-      syncApp(app, {});
+      syncApp(app, { queue: true });
       return sendJson(res, 202, { app: adminView(app) });
     }
 
@@ -1013,6 +1139,13 @@ async function handleAdmin(req, res, url) {
       return sendJson(res, 200, { settings: { ...settings } });
     }
 
+    if (what === 'backup' && !id && req.method === 'GET') return sendJson(res, 200, backupView());
+    if (what === 'restore' && !id && req.method === 'POST') {
+      const b = await readBody(req, 512 * 1024);
+      const result = await restoreBackup(b.backup, Boolean(b.removeOthers));
+      return sendJson(res, result.error ? 400 : 202, result);
+    }
+
     if (what === 'store' && !id && req.method === 'GET') return sendJson(res, 200, storeView());
     if (what === 'store' && id === 'refresh' && req.method === 'POST') {
       const b = await readBody(req);
@@ -1045,7 +1178,8 @@ const server = http.createServer(async (req, res) => {
 
     if (p.startsWith('/api/admin/')) return handleAdmin(req, res, url);
     if (p === '/api/apps' && req.method === 'GET') {
-      return sendJson(res, 200, { apps: apps.filter((a) => isInstalled(a.id)).map(publicView), categories: catsView(), site: { contact: contactView() } });
+      noteOpenTabs(url.searchParams.get('open'));
+      return sendJson(res, 200, { apps: apps.filter((a) => isInstalled(a.id)).map(publicView), categories: catsView(), site: { contact: contactView() }, hub: HUB });
     }
     const prob = p.match(/^\/api\/apps\/([a-z0-9-]+)\/problems$/);
     if (prob && req.method === 'GET') {
@@ -1060,6 +1194,16 @@ const server = http.createServer(async (req, res) => {
       const m = p.match(/^\/apps\/([a-z0-9-]+)(\/.*)?$/);
       if (!m || !ID_RE.test(m[1])) return sendText(res, 404, 'Not found');
       if (!m[2]) { res.writeHead(301, { Location: `${p}/${url.search}` }); return res.end(); }
+      const v = m[2].match(/^\/@([^/]+)(\/.*)?$/); // one particular version: /apps/<id>/@<build>/...
+      if (v && BUILD_RE.test(v[1])) {
+        if (!v[2]) { res.writeHead(301, { Location: `${p}/${url.search}` }); return res.end(); }
+        if (fs.existsSync(buildDir(m[1], v[1]))) {
+          if (await serveFrom(req, res, buildDir(m[1], v[1]), v[2], 'app')) return;
+          noteMissing(m[1], v[2].replace(/^\//, ''));
+          return sendText(res, 404, 'Not found');
+        }
+        if (v[2] === '/') { res.writeHead(302, { Location: `/apps/${m[1]}/`, 'Cache-Control': 'no-store' }); return res.end(); } // no longer kept
+      }
       if (await serveFrom(req, res, path.join(APPS_DIR, m[1], 'current'), m[2], 'app')) return;
       noteMissing(m[1], m[2].replace(/^\//, ''));
       return sendText(res, 404, 'Not found');
@@ -1090,9 +1234,9 @@ const server = http.createServer(async (req, res) => {
 
 // ---------- start ----------
 init().then(() => {
-  if (!ADMIN_TOKEN) log('ADMIN_TOKEN is not set: the Manage panel is disabled.');
+  if (!ADMIN_TOKEN) log('ADMIN_TOKEN is not set: the admin pages in Settings are disabled.');
   else if (ADMIN_TOKEN.length < 12) log('Warning: ADMIN_TOKEN is short. Use at least 12 random characters.');
-  server.listen(PORT, () => log(`ArtCraft Hub listening on :${PORT}, data in ${DATA_DIR}`));
+  server.listen(PORT, () => log(`ArtCraft Hub ${HUB.version} listening on :${PORT}, data in ${DATA_DIR}`));
   setTimeout(checkAll, 5_000);
   if (UPDATE_HOURS > 0) setInterval(checkAll, UPDATE_HOURS * 3_600_000).unref();
 });

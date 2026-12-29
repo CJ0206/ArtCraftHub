@@ -149,7 +149,7 @@
         <li>Save to a file often. Browser storage is not a backup, and a crash or cleared browser data can lose unsaved work.</li>
         <li>You are warned before closing the page or an app tab while apps are open. You can turn that off, and tab restoring too, under Settings → Preferences, which also says whether the warning is active.</li>
         <li>When an app is being installed or updated, a small card at the bottom-left shows what is happening. You can hide it and carry on working; it comes back to tell you when the app is ready, or why it could not be installed.</li>
-        <li>A banner offers a refresh when an app is added, updated or removed. Save your work first, because refreshing restarts the open apps.</li>
+        <li>A banner offers a refresh when an app is added, updated or removed. Open tabs carry on with the version they started with until then. Save your work first, because refreshing restarts the open apps.</li>
         <li>An <strong>Update</strong> tag on an app tile means a newer version exists that the site owner has not installed yet.</li>
       </ul>
 
@@ -187,7 +187,7 @@
       <h3>What the hub fixes on its own</h3>
       <ul>
         <li>It finds the web build even when a project names its files differently, and skips installers for Windows, macOS and Linux.</li>
-        <li>It checks every download before using it. If a file the app needs is in the wrong folder, it is moved into place.</li>
+        <li>It checks every download before using it. The file must match GitHub’s checksum when there is one, and if a file the app needs is in the wrong folder, it is moved into place.</li>
         <li>If the newest release is broken, the hub keeps or installs the newest one that works, remembers the broken one so it is not downloaded again, and tells the owner why in Settings.</li>
         <li>Sites built for the root of a domain have their main links adjusted so they load from here.</li>
         <li>Icons are taken from the app itself, or from the project’s repository, and a lettered tile is used if none is found.</li>
@@ -248,6 +248,25 @@
                 <li>What you were doing, and the reason shown in the red bar above the app, if there is one.</li>
                 <li>Your browser and device, and whether the address starts with <code>https://</code>.</li>
               </ul>
+            </div>
+          </section>
+
+          <section class="set-page" data-page="about" hidden>
+            <p class="eyebrow">Help and support</p>
+            <h2 class="set-title"><b>About</b> <span>this hub</span></h2>
+            <div class="set-card prose">
+              <p><strong>Version:</strong> <span id="aboutVersion"></span></p>
+              <p><strong>Built:</strong> <span id="aboutBuilt"></span></p>
+              <p><strong>Why this version was made:</strong> <span id="aboutReason"></span></p>
+            </div>
+            <h3>Why there is an update every week</h3>
+            <div class="prose">
+              <p>The hub runs on Alpine Linux and Node.js, which get security fixes of their own. The hub is rebuilt every Monday to pick those up, even when nothing in the hub has changed, so Portainer shows an update.</p>
+              <ul>
+                <li><strong>Only the last number went up</strong> (1.4.2 to 1.4.3): usually the weekly refresh, sometimes a small fix.</li>
+                <li><strong>The first or second number went up</strong> (1.4.3 to 1.5.0): the hub itself has changed.</li>
+              </ul>
+              <p>The <a href="https://github.com/CJ0206/ArtCraftHub/releases" target="_blank" rel="noopener noreferrer">releases page</a> gives the reason for each one. This is separate from updates to the apps, which the hub installs by itself.</p>
             </div>
           </section>
 
@@ -336,6 +355,23 @@
         <div class="row wide"><button class="btn solid" id="saveSiteBtn" type="button">Save footer</button></div>
         <p class="err wide" id="siteErr" role="alert"></p>
       </div>
+            </div>
+          </section>
+
+          <section class="set-page" data-page="backup" hidden>
+            <p class="eyebrow">Admin</p>
+            <h2 class="set-title"><b>Backup</b> <span>and restore</span></h2>
+            <p class="note">Covers your app list, groups and colours, pins, update switches and footer. It does not include the admin token, the downloaded apps (they are downloaded again) or anyone’s documents.</p>
+            <h3>Backup</h3>
+            <div class="set-card"><button class="btn solid" id="backupBtn" type="button">Download backup</button></div>
+            <h3>Restore</h3>
+            <div class="set-card">
+              <div class="form">
+                <label class="wide">Backup file<input id="restoreFile" type="file" accept=".json,application/json"></label>
+                <label class="wide check"><input type="checkbox" id="restoreOnly"> Also remove apps that are not in the backup</label>
+                <div class="row wide"><button class="btn" id="restoreBtn" type="button">Restore</button></div>
+                <p class="err wide" id="restoreErr" role="alert"></p>
+              </div>
             </div>
           </section>
 

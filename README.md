@@ -13,12 +13,14 @@ A small self-hosted launcher for the ArtCraft web apps (WordCraft, GridCraft, De
 - **Warns before you close the page** while apps are open, and **reopens your tabs** after a refresh or crash.
 - **Updates itself.** The container checks each app's GitHub releases every few hours and installs new versions without a restart. Visitors see a banner offering to refresh.
 - **Progress you can hide.** While an app installs or updates, a card at the bottom-left shows what is happening with a moving progress bar. Hide it and carry on working; it comes back to say the app is ready, or why it could not be installed.
-- **Checks what it installs.** Every download is verified before use. Misplaced files are moved into place, and if the newest release is broken the hub keeps or installs the newest one that works and tells you why in Settings.
+- **Updates never disturb open apps.** An open tab stays on the version it started with until you refresh or reload it, so an update cannot swap files underneath you.
+- **Checks what it installs.** Every download is checked before use, including against GitHub's SHA-256 checksum when the project's release has one. Misplaced files are moved into place, and if the newest release is broken the hub keeps or installs the newest one that works and tells you why in Settings.
 - **Settings screen**, opened as its own tab from the gear in the header or at the bottom of the rail (the **?** opens it on the help pages). **Preferences** (theme, close warning, reopening tabs, small screens) are for every visitor, and **Admin sign-in** unlocks pages to add, edit, remove and update apps, switch automatic updates on or off per app, pin an app to a version, rename groups, choose group colours, and set an optional contact line for the home page footer. The admin pages need your admin token.
 - **App store.** Admins can browse the projects in the official ArtCraft Launcher, see which ones have a web build that can run here, and add them with one click (or all the ready ones together). The list refreshes itself on the same schedule as app updates. Adding any other GitHub project by hand still works.
+- **Backup and restore.** Download your app list, groups, pins and footer as one file, and load it into this or another hub.
 - **Help and support inside Settings.** Using the apps, fixing problems, adding apps, limits and privacy, and a contact page (using the footer contact if the owner set one) are pages in the Settings sidebar. There is no separate help pop-up.
 - **Explains failures.** If an app cannot start, a bar above it says why, and Settings → Help and support has a page on what to try.
-- **No uploads.** The server has no endpoint that accepts files. Opening and saving happen in the visitor's browser.
+- **No uploads.** The server has no endpoint that accepts documents. (Restoring a backup sends only the hub's own setup, and only for a signed-in admin.) Opening and saving happen in the visitor's browser.
 - **amd64, arm64 and armv7**, so it runs on a Raspberry Pi and on normal PCs.
 
 ## Deploy
@@ -31,11 +33,36 @@ You need a long random admin token. Generate one with `openssl rand -hex 24`.
 
 ### Build it yourself on GitHub
 
-Fork or copy this repository. The workflow in `.github/workflows/docker.yml` builds a multi-architecture image to `ghcr.io/<you>/<repository>:latest` on every push to `main` and weekly. Set the package to **Public** (profile → Packages → your package → Package settings → Change visibility) so other people's Portainer can pull it.
+Fork or copy this repository. The workflow in `.github/workflows/docker.yml` tests the hub, then publishes a multi-architecture image to `ghcr.io/<you>/<repository>` when the hub's files change on `main`, and every Monday (see [Versions and weekly updates](#versions-and-weekly-updates)). Set the package to **Public** (profile → Packages → your package → Package settings → Change visibility) so other people's Portainer can pull it.
 
 After the first start, open `http://<server>:8086/`, open **Settings** (the gear), choose **Admin sign-in**, and watch the apps install.
 
-### HTTPS is required for public use
+## Versions and weekly updates
+
+**Portainer shows an update every week, even when nothing in this repository has changed. That is deliberate.** The hub runs on Alpine Linux and Node.js, which get security fixes of their own, and a Docker image only picks those up when it is rebuilt. So the image is rebuilt every Monday at 04:00 UTC. Updating is recommended, and your apps and settings are kept.
+
+Versions look like `1.4.2`:
+
+| What changed | What it means |
+|---|---|
+| Only the **last** number (1.4.2 → 1.4.3) | Usually the weekly security refresh, sometimes a small fix |
+| The **first or second** number (1.4.3 → 1.5.0) | The hub itself has changed |
+
+To see the reason for a particular update, look at the [Releases](https://github.com/CJ0206/ArtCraftHub/releases) page, or **Settings → About this hub** for the version you are running.
+
+`latest` is always the newest version. To stay on one, or go back to one, use its number instead, such as `ghcr.io/cj0206/artcrafthub:1.0.0`. A fixed version does not get the weekly security fixes.
+
+### Setting the version (for the repository owner)
+
+- Edit the **`VERSION`** file to set any of the three numbers yourself, such as `1.1.0`. Saving it publishes that version.
+- Builds only ever raise the **last** number. Each one looks up the last version published and adds one, so after `1.1.0` come `1.1.1`, `1.1.2` and so on. If you change the hub's files without editing `VERSION`, that also adds one.
+- The `VERSION` file itself is not rewritten, so it shows the number you last chose. The newest published number is on the Releases page.
+- A `VERSION` lower than what is already published stops the build with a message, so `latest` never goes backwards.
+- Changes to the README, `docs/`, tests, `docker-compose.yml` or `templates.json` do not publish anything, because they are not part of the image.
+- Every build is tested first, including starting the container. If a test fails, nothing is published and `latest` stays as it was.
+- GitHub pauses scheduled workflows in public repositories after 60 days without activity. If the weekly builds stop, turn the workflow back on in the **Actions** tab.
+
+## HTTPS is required for public use
 
 Browsers only offer the file picker, clipboard access and persistent storage on secure pages (HTTPS, or `localhost`). Over plain `http://192.168.x.x` the apps load but may not be able to save to the visitor's device. Put the container behind HTTPS with a Cloudflare Tunnel, Caddy, Nginx Proxy Manager or Traefik, forwarding to the container's port 8080.
 
@@ -46,7 +73,7 @@ Browsers only offer the file picker, clipboard access and persistent storage on 
 | `ADMIN_TOKEN` | none | Enables admin sign-in under Settings. Without it the admin pages are off and the app list is read-only. |
 | `UPDATE_INTERVAL_HOURS` | `6` | How often to check GitHub. `0` turns automatic checks off. |
 | `GITHUB_TOKEN` | none | Optional. Raises GitHub's 60 requests per hour limit. |
-| `KEEP_VERSIONS` | `2` | Installed versions kept per app. |
+| `KEEP_VERSIONS` | `2` | Installed versions kept per app. Up to three more are kept while someone still has them open, until 48 hours after they were last seen. |
 | `MAX_ZIP_MB` | `400` | Refuse release files bigger than this. |
 | `QUIET_APPS` | on | Hides routine log, info and debug messages from apps so the browser console shows warnings and errors only. Set to `0` to see everything. |
 | `STORE_URL` | the official launcher's README | Where the App store reads its list of projects. Set it empty to use only the built-in list. |
@@ -70,6 +97,10 @@ The apps every new install starts with are listed in **`default-apps.json`**. Ed
 - Group **colours** are chosen in Settings → Groups, per install. Colours are only kept for groups that still have apps.
 
 ## Adding and updating apps
+
+### Backup and restore
+
+**Settings → Backup and restore** (after signing in as admin) downloads your app list, groups and colours, pins, update switches and footer as one file. Restoring checks the whole file first, then replaces apps with the same name and leaves the others alone, unless you tick **Also remove apps that are not in the backup**. The backup does not contain the admin token, the downloaded apps or anyone's documents.
 
 ### App store
 
@@ -103,11 +134,12 @@ In **Settings → Add or edit an app** (after signing in as admin), enter a GitH
 
 **Groups.** Rename a group in Settings → Groups to move every app in it, and pick its colour. **Home page footer** is off by default; when switched on it shows your email or web address at the bottom of the home page.
 
-If something fails, the in-app **Help** button lists what visitors can try, and the app card in Settings → Apps shows the reason. The red bar above a failed app appears only when a file the app cannot run without (a script, WebAssembly or one of its parts) is missing. Optional files that apps ask for and can live without, such as extra fonts or manifests, are ignored.
+If something fails, **Settings → Help and support → Fixing problems** lists what visitors can try, and the app card in Settings → Apps shows the reason. The red bar above a failed app appears only when a file the app cannot run without (a script, WebAssembly or one of its parts) is missing. Optional files that apps ask for and can live without, such as extra fonts or manifests, are ignored.
 
 ## Icons and fonts
 
 - The header logo is `public/logo-96.png`. The browser-tab and home-screen icons are `public/icon-32.png`, `icon-192.png`, `icon-512.png` and `apple-touch-icon.png`. To change the logo, replace those files with your own images of the same names and sizes.
+- The hub's own page is in `public/` (`index.html`) and `public/_hub/` (`app.js`, `app.css`, `bridge.js`). Copies anywhere else are not used.
 - The page uses the best modern font on each device. To use [Inter](https://rsms.me/inter/) everywhere, download it, put the variable font file `InterVariable.woff2` in `public/_hub/fonts/`, and remove the comment markers around the `@font-face` block at the top of `public/_hub/app.css`.
 
 ## Things to know
